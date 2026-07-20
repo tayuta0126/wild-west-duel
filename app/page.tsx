@@ -12,13 +12,17 @@ import {
   Volume2,
   X,
 } from "lucide-react";
-import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useState } from "react";
 
 import { WesternButton } from "@/components/ui/western-button";
 import { WesternPanel } from "@/components/ui/western-panel";
 import { getSocket } from "@/lib/socket";
-import type { RoomAck } from "@/types/game";
+import {
+  MAX_PLAYER_NAME_LENGTH,
+  ROOM_CODE_LENGTH,
+  type RoomAck,
+} from "@/types/game";
 
 const features = [
   { icon: Users, title: "最大24人", text: "URLを共有してすぐ参加" },
@@ -29,10 +33,30 @@ const features = [
 type DialogMode = "create" | "join" | null;
 
 export default function Home() {
+  return (
+    <Suspense fallback={<main className="western-page" />}>
+      <HomeContent />
+    </Suspense>
+  );
+}
+
+function HomeContent() {
   const router = useRouter();
-  const [dialog, setDialog] = useState<DialogMode>(null);
+  const searchParams = useSearchParams();
+  const inviteCandidate = (searchParams.get("room") ?? "")
+    .trim()
+    .toUpperCase();
+  const invitedRoomCode = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/.test(
+    inviteCandidate,
+  )
+    ? inviteCandidate
+    : "";
+
+  const [dialog, setDialog] = useState<DialogMode>(
+    invitedRoomCode ? "join" : null,
+  );
   const [name, setName] = useState("");
-  const [roomCode, setRoomCode] = useState("");
+  const [roomCode, setRoomCode] = useState(invitedRoomCode);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -191,7 +215,7 @@ export default function Home() {
       </section>
 
       <footer className="page-footer">
-        <span>MILESTONE 1.1 — SOCKET FOUNDATION</span>
+        <span>MILESTONE 1.2 — LOBBY HARDENING</span>
         <span>PC / MOBILE</span>
       </footer>
 
@@ -245,7 +269,7 @@ export default function Home() {
                 value={name}
                 onChange={(event) => setName(event.target.value)}
                 placeholder="例：SHERIFF KEN"
-                maxLength={20}
+                maxLength={MAX_PLAYER_NAME_LENGTH}
                 autoFocus
                 disabled={loading}
               />
@@ -263,7 +287,7 @@ export default function Home() {
                       setRoomCode(event.target.value.toUpperCase())
                     }
                     placeholder="ABC123"
-                    maxLength={8}
+                    maxLength={ROOM_CODE_LENGTH}
                     disabled={loading}
                   />
                 </>
@@ -289,7 +313,7 @@ export default function Home() {
                 disabled={
                   loading ||
                   !name.trim() ||
-                  (dialog === "join" && !roomCode.trim())
+                  (dialog === "join" && roomCode.trim().length !== ROOM_CODE_LENGTH)
                 }
               >
                 {loading
