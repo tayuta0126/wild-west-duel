@@ -20,5 +20,12 @@ export type RoomState = {
 };
 
 export type RoomAck =
-  | { ok: true; room: RoomState; playerId: string; reconnectToken: string }
+  | {
+      ok: true;
+      room: RoomState;
+      playerId: string;
+      reconnectToken: string;
+    }
   | { ok: false; error: string };
+
+export type OperationAck = { ok: true } | { ok: false; error: string };

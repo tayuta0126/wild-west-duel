@@ -1,191 +1,431 @@
+import { randomBytes, randomInt } from "node:crypto";
 import { createServer } from "node:http";
-import { randomBytes } from "node:crypto";
+
 import next from "next";
-import { Server } from "socket.io";
+import { Server, type Socket } from "socket.io";
+
 import type { Player, RoomState } from "./types/game";
+import {
+  SOCKET_PROTOCOL_VERSION,
+  type ClientToServerEvents,
+  type InterServerEvents,
+  type ServerToClientEvents,
+  type SocketData,
+} from "./types/socket";
 
-const dev = process.env.NODE_ENV !== "production";
-const hostname = process.env.HOSTNAME ?? "0.0.0.0";
+const productionRequested =
+  process.argv.includes("--production") || process.env.NODE_ENV === "production";
+const dev = !productionRequested;
+const hostname = process.env.HOST ?? "0.0.0.0";
 const port = Number(process.env.PORT ?? 3000);
-const app = next({ dev, hostname, port });
-const handler = app.getRequestHandler();
 
-type InternalPlayer = Player & { socketId: string; reconnectToken: string };
-type InternalRoom = Omit<RoomState, "players"> & { players: Map<string, InternalPlayer> };
+if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+  throw new Error(`Invalid PORT value: ${process.env.PORT ?? ""}`);
+}
+
+type InternalPlayer = Player & {
+  socketId: string;
+  reconnectToken: string;
+};
+
+type InternalRoom = Omit<RoomState, "players"> & {
+  players: Map<string, InternalPlayer>;
+};
+
+type GameServer = Server<
+  ClientToServerEvents,
+  ServerToClientEvents,
+  InterServerEvents,
+  SocketData
+>;
+
+type GameSocket = Socket<
+  ClientToServerEvents,
+  ServerToClientEvents,
+  InterServerEvents,
+  SocketData
+>;
 
 const rooms = new Map<string, InternalRoom>();
-const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const roomAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const reconnectGraceMs = 30_000;
 
-function createCode() {
+function createRoomCode(): string {
   for (let attempt = 0; attempt < 50; attempt += 1) {
     let code = "";
-    for (let i = 0; i < 6; i += 1) code += alphabet[Math.floor(Math.random() * alphabet.length)];
+
+    for (let index = 0; index < 6; index += 1) {
+      code += roomAlphabet[randomInt(roomAlphabet.length)];
+    }
+
     if (!rooms.has(code)) return code;
   }
+
   throw new Error("ルームコードを発行できませんでした");
 }
 
-function publicRoom(room: InternalRoom): RoomState {
+function cleanName(value: unknown): string {
+  return String(value ?? "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .slice(0, 20);
+}
+
+function toPublicRoom(room: InternalRoom): RoomState {
   return {
     code: room.code,
     phase: room.phase,
     targetKeyword: room.targetKeyword,
     round: room.round,
     createdAt: room.createdAt,
-    players: [...room.players.values()].map(({ socketId: _s, reconnectToken: _r, ...player }) => player),
+    players: [...room.players.values()].map((player) => ({
+      id: player.id,
+      name: player.name,
+      ready: player.ready,
+      connected: player.connected,
+      isHost: player.isHost,
+      isMaster: player.isMaster,
+      money: player.money,
+    })),
   };
 }
 
-function emitRoom(io: Server, room: InternalRoom) {
-  io.to(room.code).emit("room:state", publicRoom(room));
+function emitRoom(io: GameServer, room: InternalRoom): void {
+  io.to(room.code).emit("room:state", toPublicRoom(room));
 }
 
-function cleanName(value: unknown) {
-  return String(value ?? "").trim().replace(/\s+/g, " ").slice(0, 20);
+function emitHello(socket: GameSocket): void {
+  socket.emit("server:hello", {
+    protocolVersion: SOCKET_PROTOCOL_VERSION,
+    serverTime: Date.now(),
+  });
 }
 
-function findPlayer(socketId: string) {
-  for (const room of rooms.values()) {
-    const player = [...room.players.values()].find((entry) => entry.socketId === socketId);
-    if (player) return { room, player };
+function bindSocketToPlayer(
+  socket: GameSocket,
+  room: InternalRoom,
+  player: InternalPlayer,
+): void {
+  socket.data.roomCode = room.code;
+  socket.data.playerId = player.id;
+  socket.join(room.code);
+}
+
+function findPlayer(socket: GameSocket) {
+  const { roomCode, playerId } = socket.data;
+  if (!roomCode || !playerId) return null;
+
+  const room = rooms.get(roomCode);
+  const player = room?.players.get(playerId);
+  if (!room || !player) return null;
+
+  return { room, player };
+}
+
+function promoteHost(room: InternalRoom): void {
+  if ([...room.players.values()].some((player) => player.isHost)) return;
+
+  const nextHost = [...room.players.values()].find((player) => player.connected);
+  if (nextHost) nextHost.isHost = true;
+}
+
+function removePlayer(io: GameServer, room: InternalRoom, playerId: string): void {
+  room.players.delete(playerId);
+  promoteHost(room);
+
+  if (room.players.size === 0) {
+    rooms.delete(room.code);
+    return;
   }
-  return null;
+
+  emitRoom(io, room);
 }
 
-await app.prepare();
-const httpServer = createServer(handler);
-const io = new Server(httpServer, {
-  cors: { origin: true, credentials: true },
-  pingInterval: 10000,
-  pingTimeout: 10000,
-});
+async function main(): Promise<void> {
+  const app = next({ dev, hostname, port });
+  const handler = app.getRequestHandler();
 
-io.on("connection", (socket) => {
-  socket.on("room:create", ({ name }, ack) => {
-    const safeName = cleanName(name);
-    if (!safeName) return ack({ ok: false, error: "ガンマン名を入力してください" });
+  await app.prepare();
 
-    const code = createCode();
-    const playerId = randomBytes(8).toString("hex");
-    const reconnectToken = randomBytes(20).toString("hex");
-    const player: InternalPlayer = {
-      id: playerId,
-      name: safeName,
-      ready: false,
-      connected: true,
-      isHost: true,
-      isMaster: false,
-      money: 1000,
-      socketId: socket.id,
-      reconnectToken,
-    };
-    const room: InternalRoom = {
-      code,
-      phase: "lobby",
-      players: new Map([[playerId, player]]),
-      targetKeyword: null,
-      round: 1,
-      createdAt: Date.now(),
-    };
-    rooms.set(code, room);
-    socket.join(code);
-    ack({ ok: true, room: publicRoom(room), playerId, reconnectToken });
-    emitRoom(io, room);
+  const httpServer = createServer((request, response) => {
+    handler(request, response);
   });
 
-  socket.on("room:join", ({ code, name, playerId, reconnectToken }, ack) => {
-    const safeCode = String(code ?? "").trim().toUpperCase();
-    const room = rooms.get(safeCode);
-    if (!room) return ack({ ok: false, error: "ルームが見つかりません" });
-    if (room.phase !== "lobby" && !playerId) return ack({ ok: false, error: "この決闘はすでに受付を締め切っています" });
+  const io: GameServer = new Server(httpServer, {
+    pingInterval: 10_000,
+    pingTimeout: 10_000,
+  });
 
-    if (playerId && reconnectToken) {
-      const existing = room.players.get(playerId);
-      if (existing && existing.reconnectToken === reconnectToken) {
-        existing.socketId = socket.id;
-        existing.connected = true;
-        socket.join(safeCode);
-        ack({ ok: true, room: publicRoom(room), playerId, reconnectToken });
-        emitRoom(io, room);
+  io.on("connection", (socket) => {
+    emitHello(socket);
+
+    socket.on("room:create", ({ name }, ack) => {
+      const safeName = cleanName(name);
+      if (!safeName) {
+        ack?.({ ok: false, error: "ガンマン名を入力してください" });
         return;
       }
-    }
 
-    if (room.players.size >= 24) return ack({ ok: false, error: "満員です（最大24人）" });
-    const safeName = cleanName(name);
-    if (!safeName) return ack({ ok: false, error: "ガンマン名を入力してください" });
-    const newId = randomBytes(8).toString("hex");
-    const newToken = randomBytes(20).toString("hex");
-    room.players.set(newId, {
-      id: newId,
-      name: safeName,
-      ready: false,
-      connected: true,
-      isHost: false,
-      isMaster: false,
-      money: 1000,
-      socketId: socket.id,
-      reconnectToken: newToken,
+      const code = createRoomCode();
+      const playerId = randomBytes(8).toString("hex");
+      const reconnectToken = randomBytes(20).toString("hex");
+      const player: InternalPlayer = {
+        id: playerId,
+        name: safeName,
+        ready: false,
+        connected: true,
+        isHost: true,
+        isMaster: false,
+        money: 1_000,
+        socketId: socket.id,
+        reconnectToken,
+      };
+      const room: InternalRoom = {
+        code,
+        phase: "lobby",
+        players: new Map([[playerId, player]]),
+        targetKeyword: null,
+        round: 1,
+        createdAt: Date.now(),
+      };
+
+      rooms.set(code, room);
+      bindSocketToPlayer(socket, room, player);
+      emitHello(socket);
+      ack?.({ ok: true, room: toPublicRoom(room), playerId, reconnectToken });
+      emitRoom(io, room);
     });
-    socket.join(safeCode);
-    ack({ ok: true, room: publicRoom(room), playerId: newId, reconnectToken: newToken });
-    emitRoom(io, room);
-  });
 
-  socket.on("player:ready", ({ ready }, ack) => {
-    const found = findPlayer(socket.id);
-    if (!found || found.room.phase !== "lobby") return ack?.({ ok: false, error: "READYを変更できません" });
-    found.player.ready = Boolean(ready);
-    emitRoom(io, found.room);
-    ack?.({ ok: true });
-  });
+    socket.on(
+      "room:join",
+      ({ code, name, playerId, reconnectToken }, ack) => {
+        const safeCode = String(code ?? "").trim().toUpperCase();
+        const room = rooms.get(safeCode);
 
-  socket.on("game:set", (_, ack) => {
-    const found = findPlayer(socket.id);
-    if (!found || !found.player.isHost) return ack?.({ ok: false, error: "ホストだけがSETできます" });
-    const candidates = [...found.room.players.values()].filter((p) => p.ready && p.connected);
-    if (candidates.length < 2) return ack?.({ ok: false, error: "READYした参加者が2人以上必要です" });
-    for (const player of found.room.players.values()) player.isMaster = false;
-    const master = candidates[Math.floor(Math.random() * candidates.length)];
-    master.isMaster = true;
-    found.room.phase = "master-select";
-    emitRoom(io, found.room);
-    io.to(master.socketId).emit("master:selected", { message: "あなたが今回のマスターです" });
-    setTimeout(() => {
-      if (found.room.phase === "master-select") {
-        found.room.phase = "keyword";
-        emitRoom(io, found.room);
+        if (!room) {
+          ack?.({ ok: false, error: "ルームが見つかりません" });
+          return;
+        }
+
+        if (room.phase !== "lobby" && !playerId) {
+          ack?.({
+            ok: false,
+            error: "この決闘はすでに受付を締め切っています",
+          });
+          return;
+        }
+
+        if (playerId && reconnectToken) {
+          const existing = room.players.get(playerId);
+
+          if (existing && existing.reconnectToken === reconnectToken) {
+            const previousSocketId = existing.socketId;
+            existing.socketId = socket.id;
+            existing.connected = true;
+            bindSocketToPlayer(socket, room, existing);
+            emitHello(socket);
+
+            if (previousSocketId !== socket.id) {
+              io.sockets.sockets.get(previousSocketId)?.disconnect(true);
+            }
+
+            ack?.({
+              ok: true,
+              room: toPublicRoom(room),
+              playerId,
+              reconnectToken,
+            });
+            emitRoom(io, room);
+            return;
+          }
+        }
+
+        if (room.players.size >= 24) {
+          ack?.({ ok: false, error: "満員です（最大24人）" });
+          return;
+        }
+
+        const safeName = cleanName(name);
+        if (!safeName) {
+          ack?.({ ok: false, error: "ガンマン名を入力してください" });
+          return;
+        }
+
+        const newId = randomBytes(8).toString("hex");
+        const newToken = randomBytes(20).toString("hex");
+        const player: InternalPlayer = {
+          id: newId,
+          name: safeName,
+          ready: false,
+          connected: true,
+          isHost: false,
+          isMaster: false,
+          money: 1_000,
+          socketId: socket.id,
+          reconnectToken: newToken,
+        };
+
+        room.players.set(newId, player);
+        bindSocketToPlayer(socket, room, player);
+        emitHello(socket);
+        ack?.({
+          ok: true,
+          room: toPublicRoom(room),
+          playerId: newId,
+          reconnectToken: newToken,
+        });
+        emitRoom(io, room);
+      },
+    );
+
+    socket.on("room:leave", (ack) => {
+      const found = findPlayer(socket);
+      if (!found) {
+        ack?.({ ok: false, error: "参加中のルームがありません" });
+        return;
       }
-    }, 2200);
-    ack?.({ ok: true });
+
+      socket.leave(found.room.code);
+      socket.data.roomCode = undefined;
+      socket.data.playerId = undefined;
+      removePlayer(io, found.room, found.player.id);
+      ack?.({ ok: true });
+    });
+
+    socket.on("player:ready", ({ ready }, ack) => {
+      const found = findPlayer(socket);
+      if (!found || found.room.phase !== "lobby") {
+        ack?.({ ok: false, error: "READYを変更できません" });
+        return;
+      }
+
+      found.player.ready = Boolean(ready);
+      emitRoom(io, found.room);
+      ack?.({ ok: true });
+    });
+
+    socket.on("game:set", (ack) => {
+      const found = findPlayer(socket);
+      if (
+        !found ||
+        !found.player.isHost ||
+        found.room.phase !== "lobby"
+      ) {
+        ack?.({ ok: false, error: "ホストだけがSETできます" });
+        return;
+      }
+
+      const candidates = [...found.room.players.values()].filter(
+        (player) => player.ready && player.connected,
+      );
+
+      if (candidates.length < 2) {
+        ack?.({
+          ok: false,
+          error: "READYした参加者が2人以上必要です",
+        });
+        return;
+      }
+
+      for (const player of found.room.players.values()) {
+        player.isMaster = false;
+      }
+
+      const master = candidates[randomInt(candidates.length)];
+      master.isMaster = true;
+      found.room.phase = "master-select";
+      emitRoom(io, found.room);
+      io.to(master.socketId).emit("master:selected", {
+        message: "あなたが今回のマスターです",
+      });
+
+      const roomCode = found.room.code;
+      setTimeout(() => {
+        const room = rooms.get(roomCode);
+        if (!room || room.phase !== "master-select") return;
+
+        room.phase = "keyword";
+        emitRoom(io, room);
+      }, 2_200).unref();
+
+      ack?.({ ok: true });
+    });
+
+    socket.on("master:keyword", ({ keyword }, ack) => {
+      const found = findPlayer(socket);
+      if (
+        !found ||
+        !found.player.isMaster ||
+        found.room.phase !== "keyword"
+      ) {
+        ack?.({
+          ok: false,
+          error: "マスターだけが標的を設定できます",
+        });
+        return;
+      }
+
+      const safeKeyword = String(keyword ?? "").trim().slice(0, 24);
+      if (!safeKeyword) {
+        ack?.({ ok: false, error: "標的を選択してください" });
+        return;
+      }
+
+      found.room.targetKeyword = safeKeyword;
+      found.room.phase = "armed";
+      emitRoom(io, found.room);
+      io.to(found.room.code).emit("keyword:configured", {
+        keyword: safeKeyword,
+      });
+      ack?.({ ok: true });
+    });
+
+    socket.on("disconnect", () => {
+      const found = findPlayer(socket);
+      if (!found || found.player.socketId !== socket.id) return;
+
+      const disconnectedSocketId = socket.id;
+      const roomCode = found.room.code;
+      const playerId = found.player.id;
+      found.player.connected = false;
+      emitRoom(io, found.room);
+
+      setTimeout(() => {
+        const room = rooms.get(roomCode);
+        const player = room?.players.get(playerId);
+
+        if (
+          !room ||
+          !player ||
+          player.connected ||
+          player.socketId !== disconnectedSocketId
+        ) {
+          return;
+        }
+
+        if (room.phase === "lobby") {
+          removePlayer(io, room, playerId);
+          return;
+        }
+
+        emitRoom(io, room);
+      }, reconnectGraceMs).unref();
+    });
   });
 
-  socket.on("master:keyword", ({ keyword }, ack) => {
-    const found = findPlayer(socket.id);
-    if (!found || !found.player.isMaster) return ack?.({ ok: false, error: "マスターだけが標的を設定できます" });
-    const safeKeyword = String(keyword ?? "").trim().slice(0, 24);
-    if (!safeKeyword) return ack?.({ ok: false, error: "標的を選択してください" });
-    found.room.targetKeyword = safeKeyword;
-    found.room.phase = "armed";
-    emitRoom(io, found.room);
-    io.to(found.room.code).emit("keyword:configured", { keyword: safeKeyword });
-    ack?.({ ok: true });
+  httpServer.on("error", (error) => {
+    console.error("HTTP server error", error);
   });
 
-  socket.on("disconnect", () => {
-    const found = findPlayer(socket.id);
-    if (!found) return;
-    found.player.connected = false;
-    emitRoom(io, found.room);
-    setTimeout(() => {
-      if (found.player.connected) return;
-      if (found.room.phase === "lobby") found.room.players.delete(found.player.id);
-      if (found.room.players.size === 0) rooms.delete(found.room.code);
-      else emitRoom(io, found.room);
-    }, 30000);
+  httpServer.listen(port, hostname, () => {
+    const mode = dev ? "development" : "production";
+    console.log(
+      `> Wild West Duel (${mode}) ready on http://localhost:${port}`,
+    );
   });
-});
+}
 
-httpServer.listen(port, hostname, () => {
-  console.log(`> Wild West Duel ready on http://localhost:${port}`);
+main().catch((error: unknown) => {
+  console.error("Failed to start Wild West Duel", error);
+  process.exitCode = 1;
 });

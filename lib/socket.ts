@@ -1,10 +1,17 @@
 "use client";
 
-import { io, Socket } from "socket.io-client";
+import { io, type Socket } from "socket.io-client";
 
-let socket: Socket | null = null;
+import type {
+  ClientToServerEvents,
+  ServerToClientEvents,
+} from "@/types/socket";
 
-export function getSocket(): Socket {
+export type GameSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
+
+let socket: GameSocket | null = null;
+
+export function getSocket(): GameSocket {
   if (!socket) {
     socket = io({
       autoConnect: false,
@@ -12,8 +19,11 @@ export function getSocket(): Socket {
       reconnection: true,
       reconnectionAttempts: Infinity,
       reconnectionDelay: 500,
-      timeout: 8000,
+      reconnectionDelayMax: 5_000,
+      randomizationFactor: 0.4,
+      timeout: 8_000,
     });
   }
+
   return socket;
 }
