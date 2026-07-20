@@ -1,6 +1,6 @@
 import type { OperationAck, RoomAck, RoomState } from "./game";
 
-export const SOCKET_PROTOCOL_VERSION = 1 as const;
+export const SOCKET_PROTOCOL_VERSION = 2 as const;
 
 export type ServerHello = {
   protocolVersion: typeof SOCKET_PROTOCOL_VERSION;

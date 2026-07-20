@@ -9,7 +9,8 @@
     "start": "tsx server.ts --production",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "check": "npm run lint && npm run typecheck && npm run build"
+    "check": "npm run lint && npm run typecheck && npm run test && npm run build",
+    "test": "tsx --test server/room-domain.test.ts"
   },
   "dependencies": {
     "clsx": "^2.1.1",

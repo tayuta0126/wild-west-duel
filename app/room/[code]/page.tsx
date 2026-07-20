@@ -18,21 +18,16 @@ import { useEffect, useMemo, useState } from "react";
 
 import { WesternButton } from "@/components/ui/western-button";
 import { getSocket } from "@/lib/socket";
-import type { OperationAck, RoomAck, RoomState } from "@/types/game";
+import {
+  MAX_PLAYERS,
+  TARGET_KEYWORDS,
+  type OperationAck,
+  type RoomAck,
+  type RoomState,
+} from "@/types/game";
 import type { ServerHello } from "@/types/socket";
 
-const keywords = [
-  "保安官",
-  "馬",
-  "サボテン",
-  "拳銃",
-  "カウボーイハット",
-  "酒場",
-  "金貨",
-  "列車",
-  "バッファロー",
-  "ブーツ",
-];
+const keywords = TARGET_KEYWORDS;
 
 type Identity = {
   playerId: string;
@@ -53,7 +48,9 @@ export default function RoomPage() {
 
   const [room, setRoom] = useState<RoomState | null>(null);
   const [identity, setIdentity] = useState<Identity | null>(null);
-  const [keyword, setKeyword] = useState(keywords[0]);
+  const [keyword, setKeyword] = useState<(typeof keywords)[number]>(
+    keywords[0],
+  );
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const [masterNotice, setMasterNotice] = useState(false);
@@ -93,12 +90,23 @@ export default function RoomPage() {
         }
 
         setError("");
-        setIdentity(stored);
+        const refreshedIdentity: Identity = {
+          playerId: result.playerId,
+          reconnectToken: result.reconnectToken,
+          name: stored.name,
+        };
+        sessionStorage.setItem(
+          `wwd:${code}`,
+          JSON.stringify(refreshedIdentity),
+        );
+        setIdentity(refreshedIdentity);
         setRoom(result.room);
       });
     };
 
-    const onState = (state: RoomState) => setRoom(state);
+    const onState = (state: RoomState) => {
+      if (state.code === code) setRoom(state);
+    };
     const onHello = (hello: ServerHello) => setServerHello(hello);
     const onMaster = () => {
       setMasterNotice(true);
@@ -135,10 +143,9 @@ export default function RoomPage() {
     () => room?.players.find((player) => player.id === identity?.playerId),
     [room, identity],
   );
-  const readyCount =
-    room?.players.filter((player) => player.ready).length ?? 0;
-  const connectedCount =
-    room?.players.filter((player) => player.connected).length ?? 0;
+  const readyCount = room?.stats.readyPlayers ?? 0;
+  const connectedCount = room?.stats.connectedPlayers ?? 0;
+  const participantCount = room?.stats.participatingPlayers ?? 0;
 
   const handleActionResult = (result: OperationAck) => {
     if (!result.ok) {
@@ -151,7 +158,7 @@ export default function RoomPage() {
 
   const copyInvite = async () => {
     try {
-      await navigator.clipboard.writeText(window.location.href);
+      await navigator.clipboard.writeText(inviteUrl);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1_600);
     } catch {
@@ -161,10 +168,22 @@ export default function RoomPage() {
 
   const leaveRoom = () => {
     const socket = getSocket();
-    socket.emit("room:leave", () => {
+    let completed = false;
+
+    const finish = () => {
+      if (completed) return;
+      completed = true;
       sessionStorage.removeItem(`wwd:${code}`);
       router.push("/");
-    });
+    };
+
+    if (!socket.connected) {
+      finish();
+      return;
+    }
+
+    socket.emit("room:leave", finish);
+    window.setTimeout(finish, 1_200);
   };
 
   const connectionLabel =
@@ -255,14 +274,14 @@ export default function RoomPage() {
                 <p>GUNSLINGERS</p>
                 <h2>参加ガンマン</h2>
               </div>
-              <span>{room.players.length}/24</span>
+              <span>{room.stats.totalPlayers}/{MAX_PLAYERS}</span>
             </div>
             <div className="player-list">
               {room.players.map((player, index) => (
                 <motion.div
                   layout
                   key={player.id}
-                  className={`player-row ${player.ready ? "is-ready" : ""} ${!player.connected ? "is-offline" : ""}`}
+                  className={`player-row ${player.connected && player.ready ? "is-ready" : ""} ${!player.connected ? "is-offline" : ""}`}
                 >
                   <span className="player-rank">
                     {String(index + 1).padStart(2, "0")}
@@ -291,9 +310,17 @@ export default function RoomPage() {
                     ${player.money.toLocaleString()}
                   </span>
                   <span
-                    className={`ready-badge ${player.ready ? "active" : ""}`}
+                    className={`ready-badge ${player.connected && player.ready ? "active" : ""}`}
                   >
-                    {player.ready ? "READY" : "WAIT"}
+                    {!player.connected
+                      ? "AWAY"
+                      : room.phase !== "lobby"
+                        ? player.participating
+                          ? "DUELIST"
+                          : "WATCH"
+                        : player.ready
+                          ? "READY"
+                          : "WAIT"}
                   </span>
                 </motion.div>
               ))}
@@ -389,7 +416,7 @@ export default function RoomPage() {
                 <span>TARGET LOCKED</span>
                 <strong>{room.targetKeyword}</strong>
                 <p>
-                  Phase 3で全員同期カウントダウンと早撃ちゲームへ接続します。
+                  {participantCount}人の決闘参加者で、次のカウントダウンへ進みます。
                 </p>
               </div>
             )}
@@ -409,7 +436,7 @@ export default function RoomPage() {
             <div className="qr-wrap">
               {inviteUrl && (
                 <QRCodeSVG
-                  value={window.location.href}
+                  value={inviteUrl}
                   size={156}
                   bgColor="#f4dfb6"
                   fgColor="#28150f"
