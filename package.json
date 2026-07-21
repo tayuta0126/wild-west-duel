@@ -10,7 +10,7 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "check": "npm run lint && npm run typecheck && npm run test && npm run build",
-    "test": "tsx --test server/room-domain.test.ts"
+    "test": "tsx --test server/room-domain.test.ts server/game-flow.test.ts server/server-clock.test.ts server/countdown-scheduler.test.ts server/countdown-presentation.test.ts"
   },
   "dependencies": {
     "clsx": "^2.1.1",
